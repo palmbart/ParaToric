@@ -195,7 +195,8 @@ not include. See README for full sweep commands.
   reproduce a run; public calls with seed 0 initialize a fresh random RNG.
 - Observable order is preserved. C++ series entries are real/complex variants;
   complex values can pack paired real estimators for Fredenhagen-Marcu and
-  susceptibilities. Preserve their statistics categories. `acc_ratio` stores
+  susceptibilities. `delta` is `star_x - plaquette_z`. Preserve their statistics
+  categories. `acc_ratio` stores
   raw Metropolis ratios (possibly > 1), not accepted/rejected flags.
 - Hysteresis schedules must be nonempty and equally sized. The API traverses
   them once; the Python CLI runs forward and reverse branches separately.
@@ -229,8 +230,13 @@ not include. See README for full sweep commands.
 - Kagome includes triangular and hexagonal plaquettes, with hexagons appended
   after all triangles. Both use coupling `J`; their construction blocks are
   marked in `lattice_geometry.cpp` for future separation. Boundary size (3/6)
-  identifies the shape. Kagome plaquette coordinates remain zero, and its
-  Fredenhagen-Marcu paths remain unimplemented.
+  identifies the shape. Plaquette coordinates are Cartesian centroids, wrapped
+  into the fundamental box with periodic boundaries. Kagome Fredenhagen-Marcu
+  paths follow centered primal Wilson or dual 't Hooft cycles. Open sizes 1
+  and 2 have no closed dual cycle, so the x-basis observable requires size 3
+  or larger. Both small sizes still support energy measurements. Open bond
+  percolation connects opposite cell rows or columns. Periodic bond and
+  plaquette percolation use minimum-image winding on the torus.
 - Add observables in backend `obs_vec` and Python `JobHandler.obs_dict`; update
   statistics/I/O handling if introducing a category. For geometry changes,
   update validation and check loops/percolation as well as lattice construction.
