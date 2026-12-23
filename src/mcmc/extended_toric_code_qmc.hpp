@@ -452,17 +452,17 @@ class ExtendedToricCodeQMC {
             if constexpr (Basis == 'x') {
                 const double star_x = lat.get_diag_tuple_energy_x()
                     / static_cast<double>(lat.get_vertex_count());
-                if (J == 0.) return -star_x;
+                if (J == 0.) return star_x;
                 const double plaquette_z = lat.get_non_diag_tuple_energy_x()
                     / static_cast<double>(lat.get_plaquette_count() * J);
-                return plaquette_z - star_x;
+                return star_x - plaquette_z;
             } else {
                 const double plaquette_z = lat.get_diag_tuple_energy_z()
                     / static_cast<double>(lat.get_plaquette_count());
-                if (mu == 0.) return plaquette_z;
+                if (mu == 0.) return -plaquette_z;
                 const double star_x = lat.get_non_diag_tuple_energy_z()
                     / static_cast<double>(lat.get_vertex_count() * mu);
-                return plaquette_z - star_x;
+                return star_x - plaquette_z;
             }
         };
 
