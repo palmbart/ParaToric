@@ -7,6 +7,7 @@
 #include <cmath>
 #include <format>
 #include <initializer_list>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -149,13 +150,12 @@ void make_triangular_or_kagome(LatticeGeometry& g, int L, bool periodic, bool ka
             if (kagome) {
                 // KAGOME TRIANGULAR PLAQUETTES: keep this block separate from
                 // the hexagons below for future independent plaquette terms.
-                // Percolation coordinates remain unspecified (zero).
-                cell.face({{}, {0, 0, 0, 1}, {0, 0, 0, 2}}, {});
-                if (y % 2 == 0) {
-                    cell.face({{0, 0, 0, 2}, {0, 1}, {-1, 1, 0, 1}}, {});
-                } else {
-                    cell.face({{0, 0, 0, 2}, {1, 1}, {0, 1, 0, 1}}, {});
-                }
+                const int stagger = y % 2;
+                const double center_x = x + 0.5 * stagger + 0.25;
+                cell.face({{}, {0, 0, 0, 1}, {0, 0, 0, 2}},
+                    {center_x, height * (y + 1. / 6.), 0.});
+                cell.face({{0, 0, 0, 2}, {stagger, 1}, {stagger - 1, 1, 0, 1}},
+                    {center_x, height * (y + 5. / 6.), 0.});
             } else {
                 const Coordinates coordinates{double(x), double(y), 0.};
                 cell.face({{}, {1, 0}, {y % 2, 1}}, coordinates);
@@ -171,11 +171,95 @@ void make_triangular_or_kagome(LatticeGeometry& g, int L, bool periodic, bool ka
         for (int y = 0; y < L; ++y) {
             for (int x = 0; x < L; ++x) {
                 const Cell cell{g, L, 1, 3, periodic, x, y};
+                // Compute the centroid in the unwrapped cell, then wrap the
+                // centroid itself so seam faces stay in the fundamental box.
+                double center_x = x + 0.5 * (y % 2) + 0.75;
+                if (periodic && center_x >= L) center_x -= L;
                 cell.face({{0, 0, 0, 1}, {1, 0}, {1, 0, 0, 2},
-                    {y % 2, 1, 0, 1}, {y % 2, 1}, {0, 0, 0, 2}}, {});
+                    {y % 2, 1, 0, 1}, {y % 2, 1}, {0, 0, 0, 2}},
+                    {center_x, height * (y + 0.5), 0.});
             }
         }
     }
+}
+
+// Put opposite sides roughly half a system size apart, within the available cells.
+std::pair<int, int> kagome_loop_interval(int cells, int L) {
+    const int span = std::min(L / 2, cells - 1);
+    const int first = (cells - 1 - span) / 2;
+    return {first, first + span};
+}
+
+LatticeGeometry::Path kagome_wilson_loop(const LatticeGeometry& geometry, int L) {
+    if (L == 1) return geometry.plaquettes.front();
+
+    const auto [first, last] = kagome_loop_interval(L, L);
+    const auto vertex = [L](int x, int y, int site) { return 3 * (y * L + x) + site; };
+    LatticeGeometry::Path loop;
+    int previous = vertex(first, first, 0);
+    const auto append = [&](int x, int y, int site) {
+        const int next = vertex(x, y, site);
+        loop.emplace_back(previous, next);
+        previous = next;
+    };
+
+    // Follow the staggered vertical chains on either side. At an even top
+    // row, turn at site 1 to avoid retracing the last link at the left corner.
+    for (int y = first; y < last; ++y) {
+        append(first, y, 2);
+        if (y % 2) append(first, y + 1, 1);
+        if (y + 1 < last || last % 2) append(first, y + 1, 0);
+    }
+    const auto middle_of_left_side = loop.size() / 2;
+    for (int x = first; x < last; ++x) {
+        if (x != first || last % 2) append(x, last, 1);
+        append(x + 1, last, 0);
+    }
+    for (int y = last - 1; y >= first; --y) {
+        if (y % 2) append(last, y + 1, 1);
+        append(last, y, 2);
+        append(last, y, 0);
+    }
+    for (int x = last - 1; x >= first; --x) {
+        append(x, first, 1);
+        append(x, first, 0);
+    }
+    std::rotate(loop.begin(), loop.begin() + middle_of_left_side, loop.end());
+    return loop;
+}
+
+LatticeGeometry::Path kagome_dual_loop(const LatticeGeometry& geometry, int L, bool periodic) {
+    const int hexagon_width = periodic ? L : L - 1;
+    if (hexagon_width < 2) return {};
+
+    const auto [first, last] = kagome_loop_interval(hexagon_width, L);
+    const auto hexagon_offset = geometry.plaquettes.size() - hexagon_width * hexagon_width;
+    const auto hexagon = [&](int x, int y) -> const LatticeGeometry::Path& {
+        return geometry.plaquettes[hexagon_offset + y * hexagon_width + x];
+    };
+    LatticeGeometry::Path loop;
+    const auto append = [&](VertexPair first_edge, VertexPair second_edge, bool reverse) {
+        if (reverse) std::swap(first_edge, second_edge);
+        loop.push_back(first_edge);
+        loop.push_back(second_edge);
+    };
+
+    // Join consecutive hexagons through one triangle per step. The horizontal
+    // sides use downward triangles and the vertical sides use upward ones.
+    // The edge indices refer to the ordered hexagon boundary built above.
+    const auto horizontal = [&](int x, int y, bool reverse) {
+        append(hexagon(x, y)[2], hexagon(x + 1, y)[4], reverse);
+    };
+    const auto vertical = [&](int x, int y, bool reverse) {
+        append(hexagon(x, y)[3], hexagon(x, y + 1)[y % 2 ? 1 : 5], reverse);
+    };
+    for (int y = first; y < last; ++y) vertical(first, y, false);
+    const auto middle_of_left_side = loop.size() / 2;
+    for (int x = first; x < last; ++x) horizontal(x, last, false);
+    for (int y = last - 1; y >= first; --y) vertical(last, y, true);
+    for (int x = last - 1; x >= first; --x) horizontal(x, first, true);
+    std::rotate(loop.begin(), loop.begin() + middle_of_left_side, loop.end());
+    return loop;
 }
 
 void make_honeycomb(LatticeGeometry& g, int L, bool periodic) {
@@ -267,6 +351,9 @@ LatticeGeometry make_lattice_geometry(const std::string& lattice_type, int L, co
         throw std::invalid_argument(std::format("Lattice type \"{}\" is not supported.", lattice_type));
     }
     if (L <= 0) throw std::invalid_argument("System size has to be strictly positive.");
+    if (lattice_type == "kagome" && L > std::numeric_limits<int>::max() / 6 / L) {
+        throw std::invalid_argument("Kagome system size is too large for lattice indices.");
+    }
     if (boundaries != "periodic" && boundaries != "open") {
         throw std::invalid_argument("Boundaries can be \"periodic\" or \"open\".");
     }
@@ -308,7 +395,11 @@ std::pair<LatticeGeometry::Path, LatticeGeometry::Path> make_fredenhagen_marcu_p
     std::vector<VertexPair> half_loop;
     std::vector<VertexPair> full_loop;
 
-    if (basis == 'z') {
+    if (lattice_type == "kagome") {
+        if (basis == 'z') full_loop = kagome_wilson_loop(geometry, L);
+        if (basis == 'x') full_loop = kagome_dual_loop(geometry, L, boundaries == "periodic");
+        half_loop.assign(full_loop.begin(), full_loop.begin() + full_loop.size() / 2);
+    } else if (basis == 'z') {
         if (lattice_type == "square" || lattice_type == "cubic" || lattice_type == "triangular") {
             const int z_offset = geometry.dimensionality == 3
                 ? static_cast<int>(geometry.max_coordinates[2] / 2.0) * L * L : 0;
@@ -507,12 +598,6 @@ std::pair<LatticeGeometry::Path, LatticeGeometry::Path> make_fredenhagen_marcu_p
                 }
             }
 
-        } else if (lattice_type == "kagome") {
-            // TODO: Construct Wilson paths for kagome geometry.
-#ifndef NDEBUG
-            throw std::invalid_argument("Kagome lattice is not supported for Wilson loops.");
-#endif
-            return std::make_pair(half_loop, full_loop);
         }
     } else if (basis == 'x') {
         if (L < 6) {
@@ -728,12 +813,6 @@ std::pair<LatticeGeometry::Path, LatticeGeometry::Path> make_fredenhagen_marcu_p
                 append_common_edge(prev_plaquette, next_plaquette);
                 prev_plaquette = next_plaquette;
             }
-        } else if (lattice_type == "kagome") {
-            // TODO: Construct dual 't Hooft paths for kagome geometry.
-#ifndef NDEBUG
-            throw std::invalid_argument("Kagome lattice is not supported for 't Hooft loops.");
-#endif
-            return std::make_pair(half_loop, full_loop);
         }
     }
 

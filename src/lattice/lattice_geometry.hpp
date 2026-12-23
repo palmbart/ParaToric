@@ -34,7 +34,7 @@ struct LatticeGeometry {
     std::vector<Edge> edges;
     // Each boundary is an ordered, closed sequence of vertex pairs.
     std::vector<Path> plaquettes;
-    // Historical percolation coordinates (cell labels, not face centroids).
+    // Cartesian face centroids for kagome. Other geometries use cell labels.
     std::vector<Coordinates> plaquette_coordinates;
     std::vector<std::vector<int>> cubes;
     std::vector<Coordinates> cube_coordinates;
@@ -47,8 +47,8 @@ struct LatticeGeometry {
 
 /** Tile the supported unit cells, clipping open boundaries or wrapping periodic
  * ones. Throws std::invalid_argument for invalid geometry specifications.
- * Kagome appends hexagonal plaquettes after the triangles; both shapes retain
- * zero plaquette coordinates and can be distinguished by boundary size (3/6).
+ * Kagome appends hexagonal plaquettes after the triangles. Both shapes have
+ * Cartesian centroids, wrapped into the fundamental box for periodic lattices.
  * Open cubic cubes retain the historical wrap in x.
  */
 LatticeGeometry make_lattice_geometry(
@@ -60,6 +60,8 @@ LatticeGeometry make_lattice_geometry(
  * Kept separate so other lattice classes can use geometry without these
  * observables. Honeycomb Wilson paths require size >= 3 in all builds;
  * other existing size/support checks remain limited to debug builds.
+ * Open kagome lattices of size 1 or 2 return empty dual paths because the
+ * dual graph has no cycle. Their Wilson paths are available.
  * In all builds, Wilson and 't Hooft paths reject repeated undirected edges and
  * honeycomb dual steps must cross adjacent plaquettes (std::runtime_error).
  */

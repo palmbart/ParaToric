@@ -376,7 +376,7 @@ if __name__ == '__main__':
     lattice_group = parser.add_argument_group('Lattice parameters')
     lattice_group.add_argument('-lat', '--lattice_type', 
                                help='Type of lattice used.', 
-                               type=str, default='square', choices=['square', 'cubic', 'honeycomb', 'triangular'])
+                               type=str, default='square', choices=['square', 'cubic', 'honeycomb', 'triangular', 'kagome'])
     lattice_group.add_argument('-L', '--system_size',
                                help='System size of lattice (one coordinate).',
                                type=strictly_positive_int, default=5)

@@ -201,11 +201,6 @@ void compare_parity_transitions() {
     auto reference_rng = std::make_shared<paratoric::rng::RNG>(321);
     paratoric::ExtendedToricCodeQMC<Basis> actual(actual_rng), reference(reference_rng);
     for (const auto* geometry : {"square", "triangular", "honeycomb", "kagome", "cubic"}) {
-#ifndef NDEBUG
-        // Debug construction requests unimplemented Kagome FM loop paths.
-        // Release and sanitizer builds cover its parity transitions below.
-        if (std::string(geometry) == "kagome") continue;
-#endif
         for (const auto* boundary : {"open", "periodic"}) {
             const paratoric::LatSpec spec{Basis, geometry, 6, 3., boundary, -1};
             paratoric::Lattice lat(spec, actual_rng), reference_lat(spec, reference_rng);

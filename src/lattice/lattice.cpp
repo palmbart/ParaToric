@@ -20,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <numeric>
 #include <queue>
 #include <random>
@@ -35,6 +36,49 @@
 #define UNUSED(expr) do { (void)(expr); } while (0)
 
 namespace paratoric {
+
+namespace {
+
+constexpr double kagome_row_height = std::numbers::sqrt3 / 2.;
+
+template<class Position, class Neighbors>
+bool kagome_cluster_winds(int count, double period, Position position, Neighbors neighbors) {
+    std::vector<std::array<int, 2>> images(count);
+    std::vector<bool> discovered(count, false);
+    std::vector<int> stack;
+    Lattice::SmallIndexVector connected;
+
+    for (int start = 0; start < count; ++start) {
+        if (discovered[start]) continue;
+        discovered[start] = true;
+        stack.push_back(start);
+        while (!stack.empty()) {
+            const int current = stack.back();
+            stack.pop_back();
+            const auto from = position(current);
+            connected.clear();
+            neighbors(current, connected);
+            for (int next : connected) {
+                // In cell units each kagome or dice link is shorter than half
+                // a period on either axis, even for L=2.
+                const auto to = position(next);
+                const std::array<int, 2> next_image{
+                    images[current][0] + static_cast<int>(std::round((from[0] - to[0]) / period)),
+                    images[current][1] + static_cast<int>(std::round((from[1] - to[1]) / period))};
+                if (discovered[next]) {
+                    if (images[next] != next_image) return true;
+                } else {
+                    discovered[next] = true;
+                    images[next] = next_image;
+                    stack.push_back(next);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 void Lattice::SnapshotSpoolState::reset() {
     if (stream.is_open()) {
@@ -122,9 +166,13 @@ void Lattice::init_lattice_graph() {
     cube_has_plaquettes_lookup = std::move(geometry.cube_plaquettes);
     MAX_COORDINATES = std::move(geometry.max_coordinates);
     MAX_PLAQUETTE_COORDINATES = std::move(geometry.max_plaquette_coordinates);
+    // The kagome geometry stores Cartesian centroids. Percolation uses unit
+    // cell lengths on both axes, so opposite open rows remain distinct.
+    const double row_height = LATTICE_TYPE == "kagome" ? kagome_row_height : 1.;
+    MAX_PLAQUETTE_COORDINATES[1] /= row_height;
     for (const auto& position : geometry.plaquette_coordinates) {
         plaquette_x_vector.push_back(position[0]);
-        plaquette_y_vector.push_back(position[1]);
+        plaquette_y_vector.push_back(position[1] / row_height);
         if (LATTICE_DIMENSIONALITY == 3) plaquette_z_vector.push_back(position[2]);
     }
     for (const auto& position : geometry.cube_coordinates) {
@@ -1066,6 +1114,9 @@ double Lattice::get_diag_tuple_energy_z() {
 }
 
 std::complex<double> Lattice::fredenhagen_marcu() {
+    if (LATTICE_TYPE == "kagome" && full_path_vector.empty()) {
+        throw std::invalid_argument("Open kagome 't Hooft paths require L >= 3.");
+    }
     const int half_prod = std::accumulate(
         half_path_vector.begin(), 
         half_path_vector.end(), 
@@ -1127,7 +1178,16 @@ double Lattice::get_staggered_imaginary_times_star() {
     return energy / BETA;
 }
 
-bool Lattice::is_winding_percolating() { 
+bool Lattice::is_winding_percolating() {
+    if (LATTICE_TYPE == "kagome" && BOUNDARIES == "periodic") {
+        return kagome_cluster_winds(get_vertex_count(), SYSTEM_SIZE,
+            [this](int v) { return std::array{g[v].x, g[v].y / kagome_row_height}; },
+            [this](int v, SmallIndexVector& connected) {
+                for (const auto& edge : get_star_edges(v)) {
+                    if (get_spin(edge) == -1) connected.push_back(vertices_of_edge(edge).second);
+                }
+            });
+    }
     // Set boundary values based on BOUNDARIES and dimensionality.
     const int x_left = (BOUNDARIES == "periodic") ? int(0.5 * MAX_COORDINATES[0]) : 0;
     const int y_top  = (BOUNDARIES == "periodic") ? int(0.5 * MAX_COORDINATES[1]) : 0;
@@ -1211,11 +1271,13 @@ bool Lattice::is_winding_percolating() {
 }
 
 bool Lattice::is_percolating() {
+    const bool open_kagome = LATTICE_TYPE == "kagome" && BOUNDARIES == "open";
+    if (open_kagome && SYSTEM_SIZE == 1) return false;
     int x_left = static_cast<int>(0 * MAX_COORDINATES[0]);
-    int x_right = static_cast<int>(1 * MAX_COORDINATES[0]);
+    int x_right = open_kagome ? SYSTEM_SIZE - 1 : static_cast<int>(MAX_COORDINATES[0]);
 
     int y_top = static_cast<int>(0 * MAX_COORDINATES[1]);
-    int y_bottom = static_cast<int>(1 * MAX_COORDINATES[1]);
+    int y_bottom = open_kagome ? SYSTEM_SIZE - 1 : static_cast<int>(MAX_COORDINATES[1]);
 
     int z_shallow{}, z_deep{};
 
@@ -1228,7 +1290,13 @@ bool Lattice::is_percolating() {
     const auto vs = boost::make_iterator_range(boost::vertices(g));
 
     // Helper lambda to fetch a vertex's coordinate.
-    auto get_coord = [this](int v, char axis) -> int {
+    auto get_coord = [this, open_kagome](int v, char axis) -> int {
+        if (open_kagome) {
+            // All three sites of a boundary cell belong to the same side,
+            // including sites shifted by the staggered-row embedding.
+            const int cell = v / 3;
+            return axis == 'x' ? cell % SYSTEM_SIZE : cell / SYSTEM_SIZE;
+        }
         switch (axis) {
             case 'x': return int(g[v].x);
             case 'y': return int(g[v].y);
@@ -1240,7 +1308,7 @@ bool Lattice::is_percolating() {
     // Lambda to check percolation along a given axis.
     // It performs a DFS from vertices on the 'start_bound' side and checks for any connection
     // to vertices on the 'target_bound' side through active edges (spin == -1).
-    auto check_direction = [this, &vs, &get_coord](char axis, int start_bound, int target_bound) -> bool {
+    auto check_direction = [this, &vs, &get_coord, open_kagome](char axis, int start_bound, int target_bound) -> bool {
         std::vector<int> start_vertices;
         std::copy_if(vs.begin(), vs.end(), std::back_inserter(start_vertices),
                      [=](int v) { return get_coord(v, axis) == start_bound; });
@@ -1277,7 +1345,7 @@ bool Lattice::is_percolating() {
                     const bool crosses_seam =
                         (coord_v == start_bound && coord_n == target_bound) ||
                         (coord_v == target_bound && coord_n == start_bound);
-                    if (crosses_seam)
+                    if (crosses_seam && !open_kagome)
                         continue;
 
                     dfs.push(neighbor);
@@ -1392,6 +1460,18 @@ bool Lattice::is_winding_cube_percolating() {
 } 
 
 bool Lattice::is_winding_plaquette_percolating() {
+    if (LATTICE_TYPE == "kagome" && BOUNDARIES == "periodic") {
+        return kagome_cluster_winds(get_plaquette_count(), SYSTEM_SIZE,
+            [this](int p) { return std::array{plaquette_x_vector[p], plaquette_y_vector[p]}; },
+            [this](int p, SmallIndexVector& connected) {
+                for (const auto& edge : get_plaquette_edges(p)) {
+                    if (get_spin(edge) != -1) continue;
+                    for (int next : g[edge].part_of_plaquette_lookup) {
+                        if (next != p) connected.push_back(next);
+                    }
+                }
+            });
+    }
     int x_left = static_cast<int>(0 * MAX_PLAQUETTE_COORDINATES[0]);
 
     int y_top = static_cast<int>(0 * MAX_PLAQUETTE_COORDINATES[1]);
@@ -1498,6 +1578,7 @@ bool Lattice::is_plaquette_percolating() {
     // for any connection to plaquettes on the 'target_bound' side through active
     // links (edges with spin == -1).
     auto check_direction = [this, &ps](const std::vector<double>& coord_vector, int start_bound, int target_bound) -> bool {
+        if (LATTICE_TYPE == "kagome" && start_bound == target_bound) return false;
         std::vector<int> start_plaquettes;
         std::copy_if(ps.begin(), ps.end(), std::back_inserter(start_plaquettes),
                      [&](int p) { return static_cast<int>(coord_vector[p]) == start_bound; });
@@ -1542,9 +1623,9 @@ bool Lattice::is_plaquette_percolating() {
                             // On periodic lattices those are exactly start-boundary <-> target-boundary hops.
                             const int cur_coord = static_cast<int>(coord_vector[cur]);
                             const int neighbor_coord = static_cast<int>(coord_vector[p_neighbor]);
-                            const bool crosses_seam =
+                            const bool crosses_seam = BOUNDARIES == "periodic" && (
                                 (cur_coord == start_bound && neighbor_coord == target_bound) ||
-                                (cur_coord == target_bound && neighbor_coord == start_bound);
+                                (cur_coord == target_bound && neighbor_coord == start_bound));
                             if (crosses_seam) {
                                 continue;
                             }

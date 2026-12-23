@@ -142,8 +142,35 @@ bool paths_throw(const Fixture& f, char basis) {
     (void)basis;
     return false;
 #else
-    return (basis == 'x' && f.size < 6) || std::string(f.type) == "kagome";
+    return basis == 'x' && f.size < 6 && std::string(f.type) != "kagome";
 #endif
+}
+
+LatticeGeometry::VertexPair undirected(LatticeGeometry::VertexPair edge) {
+    return std::minmax(edge.first, edge.second);
+}
+
+void check_contractible_cycle(const std::vector<LatticeGeometry::Coordinates>& points,
+                              int L, bool periodic) {
+    const double periods[] = {double(L), std::sqrt(3.) * L / 2.};
+    double displacement[2]{};
+    double doubled_area = 0.;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto& from = points[i];
+        const auto& to = points[(i + 1) % points.size()];
+        double dx = to[0] - from[0];
+        double dy = to[1] - from[1];
+        if (periodic) {
+            dx = std::remainder(dx, periods[0]);
+            dy = std::remainder(dy, periods[1]);
+        }
+        doubled_area += displacement[0] * dy - displacement[1] * dx;
+        displacement[0] += dx;
+        displacement[1] += dy;
+    }
+    BOOST_CHECK_SMALL(displacement[0], 1e-10);
+    BOOST_CHECK_SMALL(displacement[1], 1e-10);
+    BOOST_CHECK_GT(std::abs(doubled_area), 0.1);
 }
 
 } // namespace
@@ -154,19 +181,21 @@ BOOST_AUTO_TEST_CASE(geometry_and_paths_match_legacy_mappings) {
             const auto g = make_lattice_geometry(f.type, f.size, f.boundaries);
             GeometryHash hash;
             if (std::string(f.type) == "kagome") {
-                // Keep checking the original triangles and their indices even
-                // though Kagome now appends hexagons to the same registry.
+                // Freeze the original triangle indices and graph order. The
+                // new centroids and paths are checked geometrically below.
                 auto triangles = g;
                 const int count = std::string(f.boundaries) == "periodic"
                     ? 2 * f.size * f.size : f.size * f.size + (f.size - 1) * (f.size - 1);
                 triangles.plaquettes.resize(count);
-                triangles.plaquette_coordinates.resize(count);
+                triangles.plaquette_coordinates.assign(count, {});
                 triangles.plaquette_cubes.resize(count);
+                std::ranges::fill(triangles.max_plaquette_coordinates, 0.);
                 hash.add(triangles);
             } else {
                 hash.add(g);
             }
             BOOST_CHECK_EQUAL(hash.value, f.geometry);
+            if (std::string(f.type) == "kagome") continue;
             for (char basis : {'x', 'z'}) {
                 if (paths_throw(f, basis)) {
                     BOOST_CHECK_THROW(make_fredenhagen_marcu_paths(g, f.type, f.size, f.boundaries, basis), std::exception);
@@ -338,9 +367,256 @@ BOOST_AUTO_TEST_CASE(kagome_triangles_and_hexagons_tile_the_lattice) {
     }
 }
 
-#ifdef NDEBUG
-// Kagome's unimplemented Fredenhagen-Marcu paths still prevent constructing
-// Lattice in debug builds. Geometry itself is tested above in both builds.
+BOOST_AUTO_TEST_CASE(kagome_centroids_and_fredenhagen_marcu_cycles) {
+    std::vector<int> sizes;
+    for (int L = 1; L <= 40; ++L) sizes.push_back(L);
+    sizes.insert(sizes.end(), {64, 96, 128});
+    for (int L : sizes) {
+        for (const std::string boundary : {"open", "periodic"}) {
+            const bool periodic = boundary == "periodic";
+            if (periodic && L % 2) continue;
+            BOOST_TEST_CONTEXT(boundary << " L=" << L) {
+                const auto g = make_lattice_geometry("kagome", L, boundary);
+                const double periods[] = {double(L), std::sqrt(3.) * L / 2.};
+                std::map<LatticeGeometry::VertexPair, std::vector<int>> incidence;
+                std::set<std::pair<double, double>> centroids;
+                bool correct_centroids = g.plaquette_coordinates.size() == g.plaquettes.size();
+                BOOST_REQUIRE(correct_centroids);
+                double max_x = 0., max_y = 0.;
+                for (std::size_t p = 0; p < g.plaquettes.size(); ++p) {
+                    const auto& center = g.plaquette_coordinates[p];
+                    const auto& face = g.plaquettes[p];
+                    const auto& first = g.vertices[face.front().first];
+                    double average_offset[2]{};
+                    double unwrapped_offset[2]{};
+                    for (const auto& edge : face) {
+                        incidence[undirected(edge)].push_back(static_cast<int>(p));
+                        for (int axis = 0; axis < 2; ++axis) {
+                            const double step = g.vertices[edge.second][axis] - g.vertices[edge.first][axis];
+                            average_offset[axis] += unwrapped_offset[axis];
+                            unwrapped_offset[axis] += periodic ? std::remainder(step, periods[axis]) : step;
+                        }
+                    }
+                    for (int axis = 0; axis < 2; ++axis) {
+                        double error = center[axis] - (first[axis] + average_offset[axis] / face.size());
+                        if (periodic) error = std::remainder(error, periods[axis]);
+                        correct_centroids &= std::abs(error) < 1e-10 && center[axis] >= 0.
+                            && center[axis] < periods[axis];
+                    }
+                    correct_centroids &= center[2] == 0. && centroids.emplace(center[0], center[1]).second;
+                    max_x = std::max(max_x, center[0]);
+                    max_y = std::max(max_y, center[1]);
+                }
+                BOOST_CHECK(correct_centroids);
+                BOOST_CHECK_EQUAL(g.max_plaquette_coordinates[0], max_x);
+                BOOST_CHECK_EQUAL(g.max_plaquette_coordinates[1], max_y);
+
+                const auto [half, full] = make_fredenhagen_marcu_paths(g, "kagome", L, boundary, 'z');
+                BOOST_REQUIRE(!half.empty());
+                BOOST_REQUIRE_EQUAL(half.size(), full.size() / 2);
+                BOOST_CHECK(std::equal(half.begin(), half.end(), full.begin()));
+                std::set<int> vertices;
+                std::vector<LatticeGeometry::Coordinates> points;
+                for (std::size_t i = 0; i < full.size(); ++i) {
+                    BOOST_REQUIRE(incidence.contains(undirected(full[i])));
+                    BOOST_CHECK_EQUAL(full[i].second, full[(i + 1) % full.size()].first);
+                    BOOST_CHECK(vertices.insert(full[i].first).second);
+                    points.push_back(g.vertices[full[i].first]);
+                }
+                check_contractible_cycle(points, L, periodic);
+                BOOST_CHECK_GE(full.size(), 2 * L);
+                BOOST_CHECK_LE(full.size(), 5 * L);
+
+                const auto [dual_half, dual_full] = make_fredenhagen_marcu_paths(g, "kagome", L, boundary, 'x');
+                if (!periodic && L < 3) {
+                    BOOST_CHECK(dual_half.empty());
+                    BOOST_CHECK(dual_full.empty());
+                    continue;
+                }
+                BOOST_REQUIRE(!dual_half.empty());
+                BOOST_REQUIRE_EQUAL(2 * dual_half.size(), dual_full.size());
+                BOOST_CHECK(std::equal(dual_half.begin(), dual_half.end(), dual_full.begin()));
+                BOOST_CHECK_GE(dual_full.size(), 2 * L);
+                BOOST_CHECK_LE(dual_full.size(), 4 * L);
+
+                const auto& first_faces = incidence.at(undirected(dual_full[0]));
+                const auto& next_faces = incidence.at(undirected(dual_full[1]));
+                BOOST_REQUIRE_EQUAL(first_faces.size(), 2);
+                const int start = std::ranges::find(next_faces, first_faces[0]) == next_faces.end()
+                    ? first_faces[0] : first_faces[1];
+                int current = start;
+                std::set<int> visited_faces;
+                std::set<LatticeGeometry::VertexPair> visited_edges;
+                points.clear();
+                for (const auto& edge : dual_full) {
+                    const auto crossed = undirected(edge);
+                    BOOST_CHECK(visited_edges.insert(crossed).second);
+                    const auto& faces = incidence.at(crossed);
+                    BOOST_REQUIRE_EQUAL(faces.size(), 2);
+                    BOOST_REQUIRE(current == faces[0] || current == faces[1]);
+                    BOOST_CHECK(visited_faces.insert(current).second);
+                    points.push_back(g.plaquette_coordinates[current]);
+                    current = current == faces[0] ? faces[1] : faces[0];
+                }
+                BOOST_CHECK_EQUAL(current, start);
+                check_contractible_cycle(points, L, periodic);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(kagome_fredenhagen_marcu_measurements) {
+    for (const auto& [L, boundary] : {std::pair{1, "open"}, {2, "open"}, {2, "periodic"},
+                                      {3, "open"}, {6, "periodic"}, {17, "open"}, {24, "periodic"}}) {
+        const auto geometry = make_lattice_geometry("kagome", L, boundary);
+        for (char basis : {'x', 'z'}) {
+            BOOST_TEST_CONTEXT(boundary << " L=" << L << " basis=" << basis) {
+                Config cfg;
+                cfg.lat_spec = {basis, "kagome", L, 1.25, boundary, 1};
+                cfg.sim_spec.seed = 19381;
+                cfg.sim_spec.N_thermalization = 0;
+                cfg.sim_spec.N_between_samples = 0;
+                cfg.sim_spec.N_samples = 4;
+                cfg.sim_spec.N_resamples = 4;
+                cfg.sim_spec.observables = {"fredenhagen_marcu"};
+                Lattice lat(cfg.lat_spec);
+                const auto [half, full] = make_fredenhagen_marcu_paths(geometry, "kagome", L, boundary, basis);
+                if (full.empty()) {
+                    BOOST_CHECK_THROW(lat.fredenhagen_marcu(), std::invalid_argument);
+                    BOOST_CHECK_THROW(ExtendedToricCode::get_sample(cfg), std::invalid_argument);
+                    cfg.sim_spec.observables = {"energy"};
+                    BOOST_CHECK_NO_THROW(ExtendedToricCode::get_sample(cfg));
+                    continue;
+                }
+
+                BOOST_CHECK_EQUAL(lat.fredenhagen_marcu(), (std::complex<double>{1., 1.}));
+                const auto& [u, v] = full[half.size()];
+                lat.flip_spin(lat.edge_in_between(u, v));
+                BOOST_CHECK_EQUAL(lat.fredenhagen_marcu(), (std::complex<double>{1., -1.}));
+                const auto& [i, j] = half.front();
+                lat.flip_spin(lat.edge_in_between(i, j));
+                BOOST_CHECK_EQUAL(lat.fredenhagen_marcu(), (std::complex<double>{-1., 1.}));
+
+                cfg.lat_spec.default_spin = -1;
+                const double half_sign = half.size() % 2 ? -1. : 1.;
+                const double full_sign = full.size() % 2 ? -1. : 1.;
+                const auto result = ExtendedToricCode::get_sample(cfg);
+                BOOST_REQUIRE_EQUAL(result.series.size(), 1);
+                BOOST_REQUIRE_EQUAL(result.series[0].size(), cfg.sim_spec.N_samples);
+                for (const auto& obs : result.series[0]) {
+                    BOOST_CHECK_EQUAL(std::get<std::complex<double>>(obs),
+                        (std::complex<double>{half_sign, full_sign}));
+                }
+                BOOST_CHECK_EQUAL(result.mean[0], half_sign);
+                BOOST_CHECK_EQUAL(result.mean_std[0], 0.);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(kagome_plaquette_percolation_distinguishes_spans_and_winding) {
+    for (int L : {1, 2, 3, 4, 5, 8, 17}) {
+        Lattice empty({'z', "kagome", L, 1., "open", 1});
+        Lattice occupied({'z', "kagome", L, 1., "open", -1});
+        BOOST_TEST_CONTEXT("open L=" << L) {
+            BOOST_CHECK_EQUAL(empty.plaquette_percolation_probability(), 0.);
+            BOOST_CHECK_EQUAL(empty.plaquette_percolation_strength(), 0.);
+            BOOST_CHECK_EQUAL(occupied.plaquette_percolation_probability(), L > 1);
+            BOOST_CHECK_EQUAL(occupied.plaquette_percolation_strength(),
+                L > 1 ? double(occupied.largest_plaquette_cluster()) / occupied.get_plaquette_count() : 0.);
+        }
+    }
+    for (int L : {2, 4, 6, 12, 24}) {
+        Lattice lat({'z', "kagome", L, 1., "periodic", 1});
+        BOOST_TEST_CONTEXT("periodic L=" << L) {
+            BOOST_CHECK_EQUAL(lat.plaquette_percolation_probability(), 0.);
+            // A star on the seam gives a contractible four-edge dual cycle.
+            const auto star = lat.get_star_edges(0);
+            for (const auto& edge : star) lat.flip_spin(edge);
+            BOOST_CHECK_EQUAL(lat.plaquette_percolation_probability(), 0.);
+            for (const auto& edge : star) lat.flip_spin(edge);
+
+            for (const int offset : {0, L / 2, L - 1}) {
+                for (const bool vertical : {false, true}) {
+                    std::vector<Lattice::Edge> cycle;
+                    const auto hexagon = [&](int x, int y) { return lat.get_plaquette_edges(2 * L * L + y * L + x); };
+                    for (int i = 0; i < L; ++i) {
+                        const int next = (i + 1) % L;
+                        if (vertical) {
+                            cycle.push_back(hexagon(offset, i)[3]);
+                            cycle.push_back(hexagon(offset, next)[i % 2 ? 1 : 5]);
+                        } else {
+                            cycle.push_back(hexagon(i, offset)[2]);
+                            cycle.push_back(hexagon(next, offset)[4]);
+                        }
+                    }
+                    for (const auto& edge : cycle) lat.flip_spin(edge);
+                    BOOST_CHECK_EQUAL(lat.plaquette_percolation_probability(), 1.);
+                    BOOST_CHECK_EQUAL(lat.plaquette_percolation_strength(), double(2 * L) / lat.get_plaquette_count());
+                    lat.flip_spin(cycle.front());
+                    BOOST_CHECK_EQUAL(lat.plaquette_percolation_probability(), 0.);
+                    BOOST_CHECK_EQUAL(lat.plaquette_percolation_strength(), 0.);
+                    for (std::size_t i = 1; i < cycle.size(); ++i) lat.flip_spin(cycle[i]);
+                }
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(kagome_bond_percolation_distinguishes_spans_and_winding) {
+    Lattice single_cell({'z', "kagome", 1, 1., "open", 1});
+    BOOST_CHECK_EQUAL(single_cell.percolation_probability(), 0.);
+
+    for (const std::string boundary : {"open", "periodic"}) {
+        const bool periodic = boundary == "periodic";
+        for (int L : {2, 3, 4, 6, 12}) {
+            if (periodic && L % 2) continue;
+            BOOST_TEST_CONTEXT(boundary << " L=" << L) {
+                Lattice lat({'z', "kagome", L, 1., boundary, 1});
+                const auto vertex = [L](int x, int y, int site) { return 3 * (y * L + x) + site; };
+                BOOST_CHECK_EQUAL(lat.percolation_probability(), 0.);
+                if (periodic) {
+                    // The down triangle at x=0 crosses the seam but encloses
+                    // a local face, so it has zero net winding.
+                    const auto triangle = lat.get_plaquette_edges(1);
+                    for (const auto& edge : triangle) lat.flip_spin(edge);
+                    BOOST_CHECK_EQUAL(lat.percolation_probability(), 0.);
+                    for (const auto& edge : triangle) lat.flip_spin(edge);
+                }
+                for (int offset : {0, L - 1}) {
+                    for (const bool vertical : {false, true}) {
+                        std::vector<int> path{vertical ? vertex(offset, 0, 0) : vertex(0, offset, 0)};
+                        for (int i = 0; i < (periodic ? L : L - 1); ++i) {
+                            const int next = (i + 1) % L;
+                            if (vertical) {
+                                path.push_back(vertex(offset, i, 2));
+                                if (i % 2) path.push_back(vertex(offset, next, 1));
+                                path.push_back(vertex(offset, next, 0));
+                            } else {
+                                path.push_back(vertex(i, offset, 1));
+                                path.push_back(vertex(next, offset, 0));
+                            }
+                        }
+                        for (std::size_t i = 1; i < path.size(); ++i) {
+                            lat.flip_spin(lat.edge_in_between(path[i - 1], path[i]));
+                        }
+                        BOOST_CHECK_EQUAL(lat.percolation_probability(), 1.);
+                        BOOST_CHECK_EQUAL(lat.percolation_strength(), double(path.size() - 1) / lat.get_edge_count());
+                        // Cut the loop or remove the path's first intercell bond.
+                        const std::size_t cut = periodic ? 1 : 2;
+                        lat.flip_spin(lat.edge_in_between(path[cut - 1], path[cut]));
+                        BOOST_CHECK_EQUAL(lat.percolation_probability(), 0.);
+                        BOOST_CHECK_EQUAL(lat.percolation_strength(), 0.);
+                        for (std::size_t i = 1; i < path.size(); ++i) {
+                            if (i != cut) lat.flip_spin(lat.edge_in_between(path[i - 1], path[i]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(kagome_hexagons_participate_in_qmc) {
     for (const std::string boundary : {"open", "periodic"}) {
         const int L = 6;
@@ -368,17 +644,26 @@ BOOST_AUTO_TEST_CASE(kagome_hexagons_participate_in_qmc) {
             cfg.sim_spec.N_between_samples = 50;
             cfg.sim_spec.N_samples = 20;
             cfg.sim_spec.N_resamples = 10;
-            cfg.sim_spec.observables = {"energy", "energy_J", "plaquette_z", "anyon_count"};
+            cfg.sim_spec.observables = {"energy", "energy_h", "energy_lmbda", "energy_mu", "energy_J",
+                "star_x", "plaquette_z", "delta", "anyon_count", "anyon_density"};
             const auto result = ExtendedToricCode::get_sample(cfg);
             BOOST_REQUIRE_EQUAL(result.series.size(), cfg.sim_spec.observables.size());
             for (const auto& series : result.series) {
                 BOOST_REQUIRE_EQUAL(series.size(), cfg.sim_spec.N_samples);
                 for (const auto& value : series) BOOST_CHECK(std::isfinite(std::get<double>(value)));
             }
+            for (int i = 0; i < cfg.sim_spec.N_samples; ++i) {
+                const auto measure = [&](int k) { return std::get<double>(result.series[k][i]); };
+                BOOST_CHECK_SMALL(measure(0) - (measure(1) + measure(2) + measure(3) + measure(4)), 1e-10);
+                BOOST_CHECK_SMALL(measure(7) - (measure(5) - measure(6)), 1e-10);
+                const int tuples = basis == 'x' ? lat.get_vertex_count() : lat.get_plaquette_count();
+                const double diagonal_mean = measure(basis == 'x' ? 5 : 6);
+                BOOST_CHECK_SMALL(measure(8) - tuples * (1. - diagonal_mean) / 2., 1e-10);
+                BOOST_CHECK_SMALL(measure(9) - measure(8) / tuples, 1e-10);
+            }
         }
     }
 }
-#endif
 
 BOOST_AUTO_TEST_CASE(fredenhagen_marcu_uses_generated_paths) {
     for (const auto& f : fixtures) {
@@ -481,6 +766,8 @@ BOOST_AUTO_TEST_CASE(geometry_input_validation) {
     BOOST_CHECK_THROW(make_lattice_geometry("square", 6, "unknown"), std::invalid_argument);
     for (const std::string type : {"triangular", "honeycomb", "kagome"})
         BOOST_CHECK_THROW(make_lattice_geometry(type, 3, "periodic"), std::invalid_argument);
+    for (const std::string boundary : {"open", "periodic"})
+        BOOST_CHECK_THROW(make_lattice_geometry("kagome", 65536, boundary), std::invalid_argument);
 }
 
 } // namespace paratoric
